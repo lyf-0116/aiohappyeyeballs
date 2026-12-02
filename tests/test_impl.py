@@ -226,27 +226,29 @@ async def test_multiple_winners_cleaned_up(
 ) -> None:
     loop = asyncio.get_running_loop()
     finish = loop.create_future()
+    created_sockets: list[socket.socket] = []
 
     def _socket(*args, **kw):
-        return mock.MagicMock(
+        new_sock = mock.MagicMock(
             family=socket.AF_INET,
             type=socket.SOCK_STREAM,
             proto=socket.IPPROTO_TCP,
             fileno=mock.MagicMock(return_value=1),
         )
+        created_sockets.append(new_sock)
+        return new_sock
 
     async def _connect_sock(
         loop: asyncio.AbstractEventLoop,
         exceptions: list[list[OSError | RuntimeError]],
+        open_sockets: list[socket.socket],
         addr_info: AddrInfoType,
         local_addr_infos: Sequence[AddrInfoType] | None = None,
-        sockets: set[socket.socket] | None = None,
         socket_factory: SocketFactoryType | None = None,
     ) -> socket.socket:
         await finish
         sock = _socket()
-        assert sockets is not None
-        sockets.add(sock)
+        open_sockets.append(sock)
         return sock
 
     m_socket.socket = _socket  # type: ignore
@@ -286,7 +288,116 @@ async def test_multiple_winners_cleaned_up(
         )
         await asyncio.sleep(0.1)
         loop.call_soon(finish.set_result, None)
+        winner = await task
+
+    # All four attempts finished before the winner was decided. The winning
+    # socket is returned open, every runner up is closed exactly once and the
+    # shared registry has been drained.
+    assert len(created_sockets) == 4
+    assert winner is not None
+    winner.close.assert_not_called()
+    runner_ups = [sock for sock in created_sockets if sock is not winner]
+    assert len(runner_ups) == 3
+    for runner_up in runner_ups:
+        runner_up.close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@patch_socket
+async def test_failed_sequential_attempt_closes_socket_once(
+    m_socket: ModuleType,
+) -> None:
+    """A failed sequential attempt closes its socket exactly once."""
+    failing_sock = mock_nonblocking_socket()
+    winning_sock = mock_nonblocking_socket()
+    created = [failing_sock, winning_sock]
+
+    def _socket(*args, **kw):
+        return created.pop(0)
+
+    m_socket.socket = _socket  # type: ignore
+    addr_info = [
+        (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("107.6.106.82", 80),
+        ),
+        (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("107.6.106.83", 80),
+        ),
+    ]
+    attempts = {"count": 0}
+
+    async def _sock_connect(sock: socket.socket, address: tuple[str, int]) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise OSError(5, "first one fails")
+
+    loop = asyncio.get_running_loop()
+    with mock.patch.object(loop, "sock_connect", _sock_connect):
+        winner = await start_connection(addr_info)
+
+    assert winner is winning_sock
+    failing_sock.close.assert_called_once_with()
+    winning_sock.close.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch_socket
+async def test_cancelled_race_attempt_closes_its_socket(
+    m_socket: ModuleType,
+) -> None:
+    """Cancelling a pending race attempt closes the socket it already opened."""
+    created_sockets: list[socket.socket] = []
+
+    def _socket(*args, **kw):
+        new_sock = mock_nonblocking_socket()
+        created_sockets.append(new_sock)
+        return new_sock
+
+    m_socket.socket = _socket  # type: ignore
+    addr_info = [
+        (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("107.6.106.82", 80),
+        ),
+        (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            socket.IPPROTO_TCP,
+            "",
+            ("107.6.106.83", 80),
+        ),
+    ]
+
+    async def _sock_connect(sock: socket.socket, address: tuple[str, int]) -> None:
+        await asyncio.sleep(1000)
+
+    loop = asyncio.get_running_loop()
+    with (
+        mock.patch.object(loop, "sock_connect", _sock_connect),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        task = asyncio.create_task(
+            start_connection(addr_info, happy_eyeballs_delay=0.0001)
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
         await task
+
+    # Every socket created before the cancellation is closed exactly once.
+    assert created_sockets, "at least one attempt should have opened a socket"
+    for opened in created_sockets:
+        opened.close.assert_called_once_with()
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,7 @@ def tearDownModule():
 
 class StaggeredTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty(self):
-        winner, index, excs = await staggered_race(
+        winner, index, excs, _runner_ups = await staggered_race(
             [],
             delay=None,
         )
@@ -30,7 +30,7 @@ class StaggeredTests(unittest.IsolatedAsyncioTestCase):
         async def coro(index):
             return f"Res: {index}"
 
-        winner, index, excs = await staggered_race(
+        winner, index, excs, _runner_ups = await staggered_race(
             [
                 lambda: coro(0),
                 lambda: coro(1),
@@ -48,7 +48,7 @@ class StaggeredTests(unittest.IsolatedAsyncioTestCase):
                 raise ValueError(index)
             return f"Res: {index}"
 
-        winner, index, excs = await staggered_race(
+        winner, index, excs, _runner_ups = await staggered_race(
             [
                 lambda: coro(0),
                 lambda: coro(1),
@@ -68,7 +68,7 @@ class StaggeredTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(10)  # much bigger than delay
             return f"Res: {index}"
 
-        winner, index, excs = await staggered_race(
+        winner, index, excs, _runner_ups = await staggered_race(
             [
                 lambda: coro(0),
                 lambda: coro(1),
@@ -88,7 +88,7 @@ class StaggeredTests(unittest.IsolatedAsyncioTestCase):
 
         for delay in [None, 0, 0.1, 1]:
             with self.subTest(delay=delay):
-                winner, index, excs = await staggered_race(
+                winner, index, excs, _runner_ups = await staggered_race(
                     [
                         lambda: coro(0),
                         lambda: coro(1),
@@ -111,7 +111,7 @@ class StaggeredTests(unittest.IsolatedAsyncioTestCase):
 
             return f"Res: {index}"
 
-        winner, index, excs = await staggered_race(
+        winner, index, excs, _runner_ups = await staggered_race(
             [
                 lambda: coro(0),
                 lambda: coro(1),
@@ -133,7 +133,9 @@ class StaggeredTests(unittest.IsolatedAsyncioTestCase):
             return "coro"
 
         async def main():
-            winner, index, _excs = await staggered_race([coro], delay=0.1, loop=loop)
+            winner, index, _excs, _runner_ups = await staggered_race(
+                [coro], delay=0.1, loop=loop
+            )
 
             self.assertEqual(winner, "coro")
             self.assertEqual(index, 0)

@@ -50,7 +50,7 @@ class EagerTaskFactoryLoopTests(unittest.TestCase):
             raise ValueError("no good")
 
         async def run():
-            winner, index, excs = await staggered_race(
+            winner, index, excs, _runner_ups = await staggered_race(
                 [
                     lambda: asyncio.sleep(2, result="sleep2"),
                     lambda: asyncio.sleep(1, result="sleep1"),
@@ -73,7 +73,7 @@ class EagerTaskFactoryLoopTests(unittest.TestCase):
             raise ValueError("no good")
 
         async def run():
-            winner, index, excs = await staggered_race(
+            winner, index, excs, _runner_ups = await staggered_race(
                 [
                     lambda: fail(),
                     lambda: asyncio.sleep(1, result="sleep1"),

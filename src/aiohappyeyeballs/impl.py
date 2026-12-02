@@ -1,7 +1,6 @@
 """Base implementation."""
 
 import asyncio
-import contextlib
 import functools
 import itertools
 import socket
@@ -65,9 +64,17 @@ async def start_connection(
     if interleave and not single_addr_info:
         addr_infos = _interleave_addrinfos(addr_infos, interleave)
 
-    sock: socket.socket | None = None
-    # uvloop can raise RuntimeError instead of OSError
+    # One sub-list per attempted address, appended by _connect_sock when the
+    # attempt starts. In the race path the slots are filled out of order as
+    # attempts finish, so the ledgers are only folded together once every
+    # attempt has reached a verdict (see _merge_exceptions).
+    # uvloop can raise RuntimeError instead of OSError.
     exceptions: list[list[OSError | RuntimeError]] = []
+    # Every socket an attempt creates is registered here and stays owned by
+    # that attempt until a verdict is returned. _close_open_sockets is the
+    # single place that closes them, so a socket is never closed twice.
+    open_sockets: list[socket.socket] = []
+    sock: socket.socket | None = None
     if happy_eyeballs_delay is None or single_addr_info:
         # not using happy eyeballs
         for addrinfo in addr_infos:
@@ -75,49 +82,54 @@ async def start_connection(
                 sock = await _connect_sock(
                     current_loop,
                     exceptions,
+                    open_sockets,
                     addrinfo,
                     local_addr_infos,
-                    None,
                     socket_factory,
                 )
-                break
             except (RuntimeError, OSError):
-                continue
+                sock = None
+            finally:
+                # Close every attempt's socket except the winner. Running in
+                # finally also covers cancellation, and the same routine is
+                # used by the happy eyeballs branch.
+                _close_open_sockets(open_sockets, sock, exceptions)
+            if sock is not None:
+                break
     else:  # using happy eyeballs
-        open_sockets: set[socket.socket] = set()
         try:
-            sock, _, _ = await _staggered.staggered_race(
+            (
+                winner_sock,
+                _winner_index,
+                _staggered_exceptions,
+                _,
+            ) = await _staggered.staggered_race(
                 (
                     functools.partial(
                         _connect_sock,
                         current_loop,
                         exceptions,
+                        open_sockets,
                         addrinfo,
                         local_addr_infos,
-                        open_sockets,
                         socket_factory,
                     )
                     for addrinfo in addr_infos
                 ),
                 happy_eyeballs_delay,
             )
+            sock = winner_sock
         finally:
-            # If we have a winner, staggered_race will
-            # cancel the other tasks, however there is a
-            # small race window where any of the other tasks
-            # can be done before they are cancelled which
-            # will leave the socket open. To avoid this problem
-            # we pass a set to _connect_sock to keep track of
-            # the open sockets and close them here if there
-            # are any "runner up" sockets.
-            for s in open_sockets:
-                if s is not sock:
-                    with contextlib.suppress(OSError):
-                        s.close()
-            open_sockets = None  # type: ignore[assignment]
+            # On cancellation (or another BaseException) staggered_race
+            # unwinds without returning, so close every socket the attempts
+            # had opened. In the normal path the winner, if any, is preserved.
+            _close_open_sockets(open_sockets, sock)
 
     if sock is None:
-        all_exceptions = [exc for sub in exceptions for exc in sub]
+        # All attempts have reached a verdict by now, so the per-attempt
+        # sub-lists can safely be folded into one ledger. Cancelled attempts
+        # never recorded anything, so no CancelledError leaks in here.
+        all_exceptions = _merge_exceptions(exceptions)
         try:
             first_exception = all_exceptions[0]
             if len(all_exceptions) == 1:
@@ -159,32 +171,32 @@ async def start_connection(
 async def _connect_sock(
     loop: asyncio.AbstractEventLoop,
     exceptions: list[list[OSError | RuntimeError]],
+    open_sockets: list[socket.socket],
     addr_info: AddrInfoType,
     local_addr_infos: Sequence[AddrInfoType] | None = None,
-    open_sockets: set[socket.socket] | None = None,
     socket_factory: SocketFactoryType | None = None,
 ) -> socket.socket:
     """
     Create, bind and connect one socket.
 
-    If open_sockets is passed, add the socket to the set of open sockets.
-    Any failure caught here will remove the socket from the set and close it.
-
-    Callers can use this set to close any sockets that are not the winner
-    of all staggered tasks in the result there are runner up sockets aka
-    multiple winners.
+    Every socket created here is registered in ``open_sockets`` and stays
+    owned by this attempt until the caller runs ``_close_open_sockets``. On
+    success the open socket is returned and ownership passes to the caller;
+    on failure the exception is recorded and re-raised, while the socket is
+    left open in ``open_sockets`` instead of being closed here. Centralizing
+    the close in one place keeps ownership unambiguous and prevents both
+    leaks and double closes when several staggered attempts finish at once.
     """
     my_exceptions: list[OSError | RuntimeError] = []
     exceptions.append(my_exceptions)
     family, type_, proto, _, address = addr_info
-    sock = None
+    sock: socket.socket | None = None
     try:
         if socket_factory is not None:
             sock = socket_factory(addr_info)
         else:
             sock = socket.socket(family=family, type=type_, proto=proto)
-        if open_sockets is not None:
-            open_sockets.add(sock)
+        open_sockets.append(sock)
         sock.setblocking(False)
         if local_addr_infos is not None:
             for lfamily, _, _, _, laddr in local_addr_infos:
@@ -208,21 +220,47 @@ async def _connect_sock(
                 else:
                     raise OSError(f"no matching local address with {family=} found")
         await loop.sock_connect(sock, address)
-        return sock
-    except BaseException as exc:
-        if isinstance(exc, (RuntimeError, OSError)):
-            my_exceptions.append(exc)
-        if sock is not None:
-            if open_sockets is not None:
-                open_sockets.remove(sock)
-            try:
-                sock.close()
-            except OSError as e:
-                my_exceptions.append(e)
-                raise
+    except (RuntimeError, OSError) as exc:
+        my_exceptions.append(exc)
         raise
-    finally:
-        exceptions = my_exceptions = None  # type: ignore[assignment]
+    else:
+        return sock
+
+
+def _close_open_sockets(
+    open_sockets: list[socket.socket],
+    winner: socket.socket | None,
+    exceptions: list[list[OSError | RuntimeError]] | None = None,
+) -> None:
+    """
+    Close every registered socket except the winner, each exactly once.
+
+    Closing is centralized here so the sequential and happy eyeballs branches
+    share one cleanup path and an attempt never closes its own socket. When
+    ``exceptions`` is given, an error raised while closing is recorded there
+    and re-raised so callers still observe close failures.
+    """
+    close_error: OSError | None = None
+    while open_sockets:
+        sock = open_sockets.pop()
+        if sock is winner:
+            continue
+        try:
+            sock.close()
+        except OSError as exc:
+            if close_error is None:
+                close_error = exc
+    if close_error is not None:
+        if exceptions is not None:
+            exceptions.append([close_error])
+        raise close_error
+
+
+def _merge_exceptions(
+    exceptions: list[list[OSError | RuntimeError]],
+) -> list[OSError | RuntimeError]:
+    """Flatten the per-attempt exception sub-lists into one ledger."""
+    return [exc for sub in exceptions for exc in sub]
 
 
 def _interleave_addrinfos(

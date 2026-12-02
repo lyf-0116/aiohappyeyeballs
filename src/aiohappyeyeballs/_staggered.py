@@ -44,7 +44,12 @@ async def staggered_race(
     delay: float | None,
     *,
     loop: asyncio.AbstractEventLoop | None = None,
-) -> tuple[_T | None, int | None, list[BaseException | None]]:
+) -> tuple[
+    _T | None,
+    int | None,
+    list[BaseException | None],
+    list[tuple[_T, int]],
+]:
     """
     Run coroutines with staggered start times and take the first to finish.
 
@@ -82,7 +87,8 @@ async def staggered_race(
 
     Returns:
     -------
-        tuple *(winner_result, winner_index, exceptions)* where
+        tuple *(winner_result, winner_index, exceptions, runner_up_results)*
+        where
 
         - *winner_result*: the result of the winning coroutine, or ``None``
           if no coroutines won.
@@ -97,10 +103,17 @@ async def staggered_race(
           started, and the order is the same as in ``coro_fns``. The winning
           coroutine's entry is ``None``.
 
+        - *runner_up_results*: results of the coroutines that finished
+          successfully before the winner was decided (or before the race was
+          shut down). The caller owns these results and is responsible for
+          cleaning up any resources they hold, since ``staggered_race`` only
+          cancels the tasks that are still pending.
+
     """
     loop = loop or asyncio.get_running_loop()
     exceptions: list[BaseException | None] = []
     tasks: set[asyncio.Task[tuple[_T, int] | None]] = set()
+    runner_up_results: list[tuple[_T, int]] = []
 
     async def run_one_coro(
         coro_fn: Callable[[], Awaitable[_T]],
@@ -172,7 +185,7 @@ async def staggered_race(
 
                 tasks.remove(done)
                 if winner := done.result():
-                    return *winner, exceptions
+                    return *winner, exceptions, runner_up_results
     finally:
         # We either have:
         #  - a winner
@@ -186,12 +199,23 @@ async def staggered_race(
             start_next_timer.cancel()
 
         #
-        # If there are any tasks left, cancel them and than
-        # wait them so they fill the exceptions list.
+        # Pending tasks are cancelled and awaited so they still fill the
+        # exceptions list. A task that has already finished is never
+        # cancelled: its result (if any) is handed back to the caller via
+        # runner_up_results instead, so resources it produced are never
+        # abandoned or cleaned up twice.
         #
         for task in tasks:
+            if task.done():
+                if result := task.result():
+                    runner_up_results.append(result)
+                continue
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-    return None, None, exceptions
+        # Hand the finished losers back in start order rather than exposing
+        # the nondeterministic iteration order of the internal task set.
+        runner_up_results.sort(key=lambda result: result[1])
+
+    return None, None, exceptions, runner_up_results
